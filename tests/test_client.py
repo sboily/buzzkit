@@ -92,6 +92,44 @@ async def test_connect_fails_fast_when_closed_before_auth():
         assert bz.close_code == 1008
 
 
+async def test_a_publish_fails_fast_when_the_socket_closes_before_its_ok():
+    async def handler(ws):
+        auth = await _challenge_and_read_auth(ws)
+        await ws.send(json.dumps(["OK", auth["id"], True, ""]))
+        await ws.recv()  # the published event, never answered
+        await ws.close(code=1011, reason="gone")
+
+    nsec, _, _ = buzzkit.generate_keypair()
+    async with serve(handler) as url:
+        bz = BuzzClient(url, nsec)
+        await asyncio.wait_for(bz.connect(), 2)
+        event = buzzkit.build_presence_event(nsec, "online")
+        # Well under the 20 s OK timeout: the closed socket ends the wait.
+        with pytest.raises(
+            RuntimeError, match=r"connection closed before the relay answered \(code 1011\)"
+        ):
+            await asyncio.wait_for(bz.publish(event), 2)
+        await bz.close()
+
+
+async def test_a_publish_after_the_socket_closed_fails_at_once():
+    async def handler(ws):
+        auth = await _challenge_and_read_auth(ws)
+        await ws.send(json.dumps(["OK", auth["id"], True, ""]))
+        await ws.close(code=1011, reason="gone")
+
+    nsec, _, _ = buzzkit.generate_keypair()
+    async with serve(handler) as url:
+        bz = BuzzClient(url, nsec)
+        await asyncio.wait_for(bz.connect(), 2)
+        await asyncio.wait_for(bz._reader, 2)  # the relay's close was read
+        event = buzzkit.build_presence_event(nsec, "online")
+        with pytest.raises(RuntimeError, match=r"closed before the relay answered \(code 1011\)"):
+            await asyncio.wait_for(bz.publish(event), 2)
+        assert bz._pending_ok == {}
+        await bz.close()
+
+
 # ── start_huddle ─────────────────────────────────────────────────────────────
 
 

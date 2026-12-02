@@ -11,7 +11,8 @@ first — or use the client as an async context manager::
 
 Reconnection is intentionally left to the caller (e.g. RoomKit's SourceProvider
 already owns reconnect/health); on a dropped socket, active subscriptions receive
-a final ``closed`` and their iterators stop.
+a final ``closed`` and their iterators stop, and a :meth:`publish` still waiting
+for its OK fails at once.
 """
 
 from __future__ import annotations
@@ -473,8 +474,20 @@ class BuzzClient:
             self._settle_auth(
                 f"connection closed before NIP-42 auth completed (code {self.close_code})"
             )
+            self._settle_publishes(self._closed_before_answer())
             for q in self._subs.values():
                 q.put_nowait(("closed", "connection lost"))
+
+    def _closed_before_answer(self) -> str:
+        return f"connection closed before the relay answered (code {self.close_code})"
+
+    def _settle_publishes(self, error: str) -> None:
+        """Fail every :meth:`publish` still waiting for its OK: no answer
+        comes on a closed socket, so none waits out its timeout."""
+        pending, self._pending_ok = self._pending_ok, {}
+        for fut in pending.values():
+            if not fut.done():
+                fut.set_exception(RuntimeError(error))
 
     async def _on_auth_challenge(self, challenge: str) -> None:
         auth_ev = json.loads(
@@ -499,15 +512,24 @@ class BuzzClient:
     async def publish(self, event_json: str) -> dict:
         """Publish a signed event over the WebSocket and await the relay OK.
 
+        Raises ``RuntimeError`` at once when the socket closes before the
+        relay answered, and ``TimeoutError`` when no answer comes in 20 s.
+
         Use this for ephemeral kinds (20000–29999) which the HTTP bridge rejects.
         """
         if self._ws is None:
             raise RuntimeError("call connect() before publish()")
+        if self._reader is not None and self._reader.done():
+            raise RuntimeError(self._closed_before_answer())
         ev = json.loads(event_json)
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending_ok[ev["id"]] = fut
-        await self._ws.send(json.dumps(["EVENT", ev]))
-        accepted, message = await asyncio.wait_for(fut, timeout=_OK_TIMEOUT)
+        try:
+            await self._ws.send(json.dumps(["EVENT", ev]))
+            accepted, message = await asyncio.wait_for(fut, timeout=_OK_TIMEOUT)
+        finally:
+            if self._pending_ok.get(ev["id"]) is fut:
+                del self._pending_ok[ev["id"]]
         return {"accepted": accepted, "event_id": ev["id"], "message": message}
 
     async def subscribe(
