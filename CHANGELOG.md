@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `BuzzClient.publish` (and `join_channel`, `publish_presence`, every
+  WebSocket publish) fails at once with `RuntimeError("connection closed
+  before the relay answered (code …)")` when the socket closes before the
+  relay's OK. It waited out its 20 s timeout and raised a `TimeoutError`
+  with no message: the read loop settled the pending AUTH and the
+  subscriptions on a close, not the pending publishes. A publish started
+  once the socket is closed fails the same way, where it raised websockets'
+  `ConnectionClosedError`; and a publish no longer leaves its wait behind
+  when it fails or times out.
+
 ## [0.3.1] — 2026-10-01
 
 ### Security
