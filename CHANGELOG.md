@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once the socket is closed fails the same way, where it raised websockets'
   `ConnectionClosedError`; and a publish no longer leaves its wait behind
   when it fails or times out.
+- `BuzzClient.close` closes the WebSocket when the read loop ended on an
+  error, a frame it could not read (a JSON object, a missing field). It
+  raised that error before closing, and left the socket open.
 
 ## [0.3.1] — 2026-10-01
 
