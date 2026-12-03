@@ -566,12 +566,18 @@ class BuzzClient:
             yield ev
 
     async def close(self) -> None:
-        """Cancel the reader task and close the WebSocket."""
-        if self._reader is not None:
-            self._reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reader
+        """Cancel the reader task and close the WebSocket.
+
+        The WebSocket is closed even when the reader ended on an error,
+        which is raised once it is.
+        """
+        try:
+            if self._reader is not None:
+                self._reader.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._reader
+        finally:
             self._reader = None
-        if self._ws is not None:
-            await self._ws.close()
-            self._ws = None
+            if self._ws is not None:
+                await self._ws.close()
+                self._ws = None

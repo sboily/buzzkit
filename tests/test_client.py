@@ -130,6 +130,29 @@ async def test_a_publish_after_the_socket_closed_fails_at_once():
         await bz.close()
 
 
+async def test_close_closes_the_socket_after_a_frame_the_reader_fails_on():
+    closed: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    async def handler(ws):
+        auth = await _challenge_and_read_auth(ws)
+        await ws.send(json.dumps(["OK", auth["id"], True, ""]))
+        await ws.send(json.dumps({"a": 1}))  # no list: the reader fails on it
+        await ws.wait_closed()
+        closed.set_result(ws.close_code)
+
+    nsec, _, _ = buzzkit.generate_keypair()
+    async with serve(handler) as url:
+        bz = BuzzClient(url, nsec)
+        await asyncio.wait_for(bz.connect(), 2)
+        await asyncio.wait({bz._reader}, timeout=2)
+        assert isinstance(bz._reader.exception(), KeyError)
+        # The reader's error still reaches the caller, once the socket is closed.
+        with pytest.raises(KeyError):
+            await bz.close()
+        assert await asyncio.wait_for(closed, 2) == 1000
+        assert bz._ws is None
+
+
 # ── start_huddle ─────────────────────────────────────────────────────────────
 
 
