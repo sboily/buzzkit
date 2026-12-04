@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `BuzzClient`'s HTTP bridge requests (`post_event` and every method that
+  posts, `query`, `claim_invite`) run on `httpx2` (≥ 2.14) in place of
+  `httpx`, and share one HTTP client per `BuzzClient`: built at the first
+  request, with the environment's proxies and certificates read then, and
+  its connections kept alive between requests. Before, each request built
+  a client of its own. A failed request raises `httpx2`'s exceptions
+  (`httpx2.ConnectError`, `httpx2.InvalidURL`, …) where it raised
+  `httpx`'s. Without `SSL_CERT_FILE` or `SSL_CERT_DIR`, certificates are
+  verified against the system's store (`httpx2`'s default) where `httpx`
+  used `certifi`'s.
+- New `BuzzClient.aclose()`: closes the WebSocket, as `close()` does, and
+  the HTTP client. Leaving `async with BuzzClient(...)` now calls it. A
+  bridge request after it builds a new client. `close()` still closes the
+  WebSocket alone, so a reconnect loop that calls it keeps the HTTP client.
+
+### Fixed
+
+- An IPv6 range in `NO_PROXY` (`fd00::/8`, common in corporate lists) no
+  longer fails every bridge request: `httpx` refused to build a client
+  with it (`InvalidURL: Invalid port: ':'`, encode/httpx#3221). `httpx2`
+  reads IPv4 and IPv6 ranges and bracketed addresses (`[::1]`) in
+  `NO_PROXY` as ranges and addresses.
+
 ## [0.3.2] — 2026-12-02
 
 ### Fixed

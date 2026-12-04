@@ -9,27 +9,122 @@ import uuid
 import warnings
 
 import buzzkit
-import httpx
+import httpx2
 import pytest
 import websockets
 from buzzkit.client import BuzzClient
 
 
 async def test_post_event_surfaces_relay_error_body(monkeypatch):
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(400, json={"error": "invalid: edit target event not found"})
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(400, json={"error": "invalid: edit target event not found"})
 
-    real = httpx.AsyncClient
+    real = httpx2.AsyncClient
     monkeypatch.setattr(
-        httpx,
+        httpx2,
         "AsyncClient",
-        lambda **kw: real(transport=httpx.MockTransport(handler), timeout=1),
+        lambda **kw: real(transport=httpx2.MockTransport(handler), timeout=1),
     )
     nsec, _, _ = buzzkit.generate_keypair()
     bz = BuzzClient("wss://relay.example", nsec)
     ev = buzzkit.build_message_event(nsec, str(uuid.uuid4()), "x")
     with pytest.raises(RuntimeError, match="edit target event not found"):
         await bz.post_event(ev)
+
+
+# ── One HTTP client per BuzzClient (local bridge) ────────────────────────────
+
+_OK = b'{"accepted": true, "event_id": "e", "message": ""}'
+_PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+
+
+class _Bridge:
+    """A local HTTP bridge: answers every request with an OK, keeps each
+    connection alive, and counts the requests and the connections it took
+    and saw closed."""
+
+    def __init__(self) -> None:
+        self.requests = 0
+        self.connections = 0
+        self.closed = 0
+        self.all_closed = asyncio.Event()
+
+    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.connections += 1
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                lines = head.decode("latin-1").lower().split("\r\n")
+                sized = [line for line in lines if line.startswith("content-length:")]
+                await reader.readexactly(int(sized[0].split(":", 1)[1]) if sized else 0)
+                self.requests += 1
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: %d\r\n\r\n%s" % (len(_OK), _OK)
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+            self.closed += 1
+            if self.closed == self.connections:
+                self.all_closed.set()
+
+
+@contextlib.asynccontextmanager
+async def bridge():
+    served = _Bridge()
+    server = await asyncio.start_server(served.serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        yield f"ws://127.0.0.1:{port}", served
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.fixture
+def without_proxies(monkeypatch):
+    """An environment that names no proxy and no NO_PROXY entry."""
+    for name in _PROXY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+
+
+async def test_bridge_requests_go_out_with_an_ipv6_range_in_no_proxy(without_proxies, monkeypatch):
+    # httpx refused to build a client when NO_PROXY held an IPv6 range
+    # (all://[fd00::/8]: "Invalid port: ':'"), so every bridge request failed.
+    monkeypatch.setenv("NO_PROXY", "fd00::/8")
+    nsec, _, _ = buzzkit.generate_keypair()
+    async with bridge() as (url, served):
+        bz = BuzzClient(url, nsec)
+        try:
+            for text in ("one", "two"):
+                ev = buzzkit.build_message_event(nsec, str(uuid.uuid4()), text)
+                answer = await asyncio.wait_for(bz.post_event(ev), 2)
+                assert answer["accepted"] is True
+        finally:
+            await bz.aclose()
+    assert served.requests == 2
+
+
+async def test_one_http_client_serves_every_request_and_aclose_closes_it(without_proxies):
+    nsec, _, _ = buzzkit.generate_keypair()
+    async with bridge() as (url, served):
+        bz = BuzzClient(url, nsec)
+        for text in ("one", "two", "three"):
+            ev = buzzkit.build_message_event(nsec, str(uuid.uuid4()), text)
+            await asyncio.wait_for(bz.post_event(ev), 2)
+        # close() is the WebSocket's alone (a reconnect loop calls it).
+        await bz.close()
+        await asyncio.wait_for(bz.query([{"kinds": [9], "limit": 1}]), 2)
+        # One client: its kept-alive connection carries every request.
+        assert (served.requests, served.connections) == (4, 1)
+        await bz.aclose()
+        # Nothing left open once the client is closed.
+        await asyncio.wait_for(served.all_closed.wait(), 2)
+        assert served.closed == 1
 
 
 # ── WebSocket auth handshake (fake relay) ────────────────────────────────────

@@ -19,7 +19,10 @@ async def main() -> None:
     message = sys.argv[2] if len(sys.argv) > 2 else "hello from buzzkit \U0001f41d"
 
     bz = BuzzClient(relay_url(), agent_secret())
-    print(await bz.send_message(channel_id, message))
+    try:
+        print(await bz.send_message(channel_id, message))
+    finally:
+        await bz.aclose()
 
 
 if __name__ == "__main__":

@@ -17,7 +17,10 @@ async def main() -> None:
         raise SystemExit("usage: claim_invite.py <invite_url_or_code>")
 
     bz = BuzzClient(relay_url(), agent_secret())
-    print(await bz.claim_invite(sys.argv[1]))
+    try:
+        print(await bz.claim_invite(sys.argv[1]))
+    finally:
+        await bz.aclose()
 
 
 if __name__ == "__main__":
