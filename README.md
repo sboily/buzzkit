@@ -161,6 +161,10 @@ claiming. After joining, `set_profile(...)` gives the agent a display name.
 | `HuddleClient.connect / send_pcm / events / clear_queue / leave` | huddle voice (Opus) |
 | `HuddleEncoder` / `HuddleDecoder` | raw huddle wire frames ↔ PCM |
 
+The bridge requests share one HTTP client, tied to the event loop and the
+process that built it: a request from another loop, or from a forked child,
+builds a new one. Call `aclose()` from the loop that made the requests.
+
 Threaded replies: `send_message(..., reply_to=<event-id>)` (add
 `reply_root=` for nested replies). Reconnect note: check
 `BuzzClient.close_code` in your reconnect loop. The relay closes with code

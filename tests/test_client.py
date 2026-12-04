@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
+import os
+import threading
 import uuid
 import warnings
 
@@ -48,9 +51,11 @@ class _Bridge:
         self.connections = 0
         self.closed = 0
         self.all_closed = asyncio.Event()
+        self.writers: set[asyncio.StreamWriter] = set()
 
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.connections += 1
+        self.writers.add(writer)
         try:
             while True:
                 head = await reader.readuntil(b"\r\n\r\n")
@@ -67,21 +72,52 @@ class _Bridge:
             pass
         finally:
             writer.close()
+            self.writers.discard(writer)
             self.closed += 1
             if self.closed == self.connections:
                 self.all_closed.set()
 
 
 @contextlib.asynccontextmanager
-async def bridge():
+async def bridge(host: str = "127.0.0.1"):
     served = _Bridge()
-    server = await asyncio.start_server(served.serve, "127.0.0.1", 0)
+    server = await asyncio.start_server(served.serve, host, 0)
     port = server.sockets[0].getsockname()[1]
+    netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     try:
-        yield f"ws://127.0.0.1:{port}", served
+        yield f"ws://{netloc}", served
     finally:
         server.close()
+        # wait_closed() waits for every connection to close: close the
+        # bridge's side of those a client left open, so a test that leaks
+        # one fails on its assertion instead of hanging here.
+        for writer in list(served.writers):
+            writer.close()
         await server.wait_closed()
+
+
+@contextlib.contextmanager
+def bridge_on_a_loop_of_its_own():
+    """The bridge, served by a thread on an event loop of its own: it
+    outlives the loops, and the forked children, a test requests from."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    def on_its_loop(coro):
+        return asyncio.run_coroutine_threadsafe(coro, loop).result(5)
+
+    served = bridge()
+    try:
+        url_and_served = on_its_loop(served.__aenter__())
+        try:
+            yield url_and_served
+        finally:
+            on_its_loop(served.__aexit__(None, None, None))
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.close()
 
 
 @pytest.fixture
@@ -92,12 +128,18 @@ def without_proxies(monkeypatch):
         monkeypatch.delenv(name.lower(), raising=False)
 
 
-async def test_bridge_requests_go_out_with_an_ipv6_range_in_no_proxy(without_proxies, monkeypatch):
+async def test_a_bridge_inside_an_ipv6_range_in_no_proxy_is_reached_directly(
+    without_proxies, monkeypatch
+):
     # httpx refused to build a client when NO_PROXY held an IPv6 range
-    # (all://[fd00::/8]: "Invalid port: ':'"), so every bridge request failed.
-    monkeypatch.setenv("NO_PROXY", "fd00::/8")
+    # (all://[fd00::/8]: "Invalid port: ':'"), so every bridge request failed;
+    # httpx2 before 2.14 took the range for a host name, so the request went
+    # to the proxy. The proxy here takes no connection: only a direct
+    # request reaches the bridge.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("NO_PROXY", "fd00::/8, ::/64")
     nsec, _, _ = buzzkit.generate_keypair()
-    async with bridge() as (url, served):
+    async with bridge("::1") as (url, served):
         bz = BuzzClient(url, nsec)
         try:
             for text in ("one", "two"):
@@ -125,6 +167,77 @@ async def test_one_http_client_serves_every_request_and_aclose_closes_it(without
         # Nothing left open once the client is closed.
         await asyncio.wait_for(served.all_closed.wait(), 2)
         assert served.closed == 1
+
+
+# The client each ended loop built is dropped unclosed, by design: its socket
+# closes as it is collected, with a ResourceWarning, collected in the test.
+@pytest.mark.filterwarnings("ignore::ResourceWarning")
+def test_bridge_requests_from_one_event_loop_after_another_all_go_out(without_proxies):
+    # The HTTP client belongs to the event loop it was built on: once that
+    # loop had ended, every later request failed ("Event loop is closed").
+    nsec, _, _ = buzzkit.generate_keypair()
+    with bridge_on_a_loop_of_its_own() as (url, served):
+        bz = BuzzClient(url, nsec)
+        for text in ("one", "two", "three"):
+            ev = buzzkit.build_message_event(nsec, str(uuid.uuid4()), text)
+            answer = asyncio.run(asyncio.wait_for(bz.post_event(ev), 2))
+            assert answer["accepted"] is True
+        asyncio.run(bz.aclose())
+    assert served.requests == 3
+    gc.collect()
+
+
+def _in_a_forked_child(send) -> str:
+    """What ``send()`` returns, or raises, in a forked child."""
+    read_end, write_end = os.pipe()
+    with warnings.catch_warnings():
+        # The bridge's thread makes this process a threaded one to fork.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        try:
+            try:
+                outcome = repr(send())
+            except BaseException as exc:
+                outcome = f"{type(exc).__name__}: {exc}"
+            os.write(write_end, outcome.encode()[:4096])
+        finally:
+            os._exit(0)
+    os.close(write_end)
+    with os.fdopen(read_end, "rb") as answer:
+        outcome = answer.read().decode()
+    os.waitpid(pid, 0)
+    return outcome
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="no os.fork on this platform")
+@pytest.mark.parametrize("child_loop", ["a new loop", "the parent's loop"])
+def test_a_forked_child_sends_its_bridge_requests_on_a_connection_of_its_own(
+    without_proxies, child_loop
+):
+    # The HTTP client and its connections belong to the process that built
+    # them: a forked child failed on the parent's loop, or sent its request
+    # on the parent's connection.
+    nsec, _, _ = buzzkit.generate_keypair()
+
+    def post(text):
+        ev = buzzkit.build_message_event(nsec, str(uuid.uuid4()), text)
+        return asyncio.wait_for(bz.post_event(ev), 2)
+
+    with bridge_on_a_loop_of_its_own() as (url, served):
+        bz = BuzzClient(url, nsec)
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(post("parent"))
+            run = asyncio.run if child_loop == "a new loop" else loop.run_until_complete
+            child = _in_a_forked_child(lambda: run(post("child"))["accepted"])
+            assert child == "True"
+            assert served.connections == 2
+            assert loop.run_until_complete(post("parent again"))["accepted"] is True
+            loop.run_until_complete(bz.aclose())
+        finally:
+            loop.close()
+    assert served.requests == 3
 
 
 # ── WebSocket auth handshake (fake relay) ────────────────────────────────────

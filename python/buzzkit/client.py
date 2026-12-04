@@ -3,7 +3,9 @@
 HTTP methods (:meth:`BuzzClient.post_event`, :meth:`send_message`,
 :meth:`query`, :meth:`claim_invite`, …) need no connection. They share one
 HTTP client, built at the first request with the environment's proxies and
-certificates, and closed by :meth:`BuzzClient.aclose`. WebSocket methods
+certificates, and closed by :meth:`BuzzClient.aclose`. That client belongs
+to the event loop and the process it was built in: a request from another
+loop, or from a forked child, builds a new one. WebSocket methods
 (:meth:`subscribe`, :meth:`publish`) require :meth:`connect` first — or use
 the client as an async context manager, which closes both on exit::
 
@@ -23,6 +25,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import uuid
 import warnings
 from collections.abc import AsyncIterator
@@ -46,6 +49,11 @@ _MAX_FRAME = 1 << 20
 # relay's huddle TTL: 3600 s, or BUZZ_EPHEMERAL_TTL_OVERRIDE, which replaces
 # whatever the client sends (block/buzz#6056).
 _HUDDLE_TTL = 3600
+
+
+def _running_owner() -> tuple[asyncio.AbstractEventLoop, int]:
+    """The event loop and the process an HTTP client built now belongs to."""
+    return asyncio.get_running_loop(), os.getpid()
 
 
 def _checked(r: httpx2.Response) -> httpx2.Response:
@@ -101,6 +109,7 @@ class BuzzClient:
         self._subs: dict[str, asyncio.Queue] = {}
         self._pending_ok: dict[str, asyncio.Future] = {}
         self._http_client: httpx2.AsyncClient | None = None
+        self._http_owner: tuple[asyncio.AbstractEventLoop, int] | None = None
 
     # ------------------------------------------------------------------ HTTP
 
@@ -110,9 +119,18 @@ class BuzzClient:
     def _bridge(self) -> httpx2.AsyncClient:
         """The HTTP client every bridge request goes through: built at the
         first one, reading the environment's proxies and certificates then,
-        and kept until :meth:`aclose`."""
-        if self._http_client is None:
+        and kept until :meth:`aclose`.
+
+        Its connections belong to the event loop and the process it was
+        built in, so a request from another loop, or from a forked child,
+        builds a new client. The old one is dropped, not closed: closing it
+        needs its own loop, and in a child it would act on connections the
+        parent still uses.
+        """
+        owner = _running_owner()
+        if self._http_client is None or self._http_owner != owner:
             self._http_client = httpx2.AsyncClient(timeout=_HTTP_TIMEOUT)
+            self._http_owner = owner
         return self._http_client
 
     async def post_event(self, event_json: str) -> dict:
@@ -596,10 +614,12 @@ class BuzzClient:
     async def aclose(self) -> None:
         """Close the WebSocket (:meth:`close`) and the HTTP client the bridge
         requests share. The HTTP client is closed even when :meth:`close`
-        raises; a later bridge request builds a new one."""
+        raises; a later bridge request builds a new one. An HTTP client built
+        on another event loop, or in a parent process, is dropped unclosed
+        (see :meth:`_bridge`)."""
         try:
             await self.close()
         finally:
             http_client, self._http_client = self._http_client, None
-            if http_client is not None:
+            if http_client is not None and self._http_owner == _running_owner():
                 await http_client.aclose()
