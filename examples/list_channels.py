@@ -13,7 +13,10 @@ from buzzkit import BuzzClient
 
 async def main() -> None:
     bz = BuzzClient(relay_url(), agent_secret())
-    channels = await bz.list_channels()
+    try:
+        channels = await bz.list_channels()
+    finally:
+        await bz.aclose()
     print(f"{len(channels)} channel(s):")
     for ch in channels:
         print(f"  {ch['channel_id']}  {ch['name']}")

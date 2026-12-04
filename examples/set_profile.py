@@ -16,7 +16,10 @@ async def main() -> None:
     name = sys.argv[1] if len(sys.argv) > 1 else "buzzkit agent"
 
     bz = BuzzClient(relay_url(), agent_secret())
-    print(await bz.set_profile(name, about="posted via buzzkit"))
+    try:
+        print(await bz.set_profile(name, about="posted via buzzkit"))
+    finally:
+        await bz.aclose()
 
 
 if __name__ == "__main__":

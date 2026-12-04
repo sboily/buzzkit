@@ -1,9 +1,13 @@
 """Async client for a Buzz relay: HTTP bridge + authenticated WebSocket.
 
 HTTP methods (:meth:`BuzzClient.post_event`, :meth:`send_message`,
-:meth:`query`, :meth:`claim_invite`, …) are one-shot and need no connection.
-WebSocket methods (:meth:`subscribe`, :meth:`publish`) require :meth:`connect`
-first — or use the client as an async context manager::
+:meth:`query`, :meth:`claim_invite`, …) need no connection. They share one
+HTTP client, built at the first request with the environment's proxies and
+certificates, and closed by :meth:`BuzzClient.aclose`. That client belongs
+to the event loop and the process it was built in: a request from another
+loop, or from a forked child, builds a new one. WebSocket methods
+(:meth:`subscribe`, :meth:`publish`) require :meth:`connect` first — or use
+the client as an async context manager, which closes both on exit::
 
     async with BuzzClient(relay_url, nsec) as bz:
         async for event in bz.subscribe_channel(channel_id):
@@ -21,12 +25,13 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import uuid
 import warnings
 from collections.abc import AsyncIterator
 from typing import Any
 
-import httpx
+import httpx2
 import websockets
 
 from . import _native
@@ -35,6 +40,7 @@ from .agents import verify_agent_profile
 logger = logging.getLogger("buzzkit.client")
 
 _AUTH_TIMEOUT = 20.0
+_HTTP_TIMEOUT = 20.0
 _OK_TIMEOUT = 20.0
 # Inbound cap for frames *from* the relay. The relay's own inbound limit is
 # 512 KiB by default (BUZZ_MAX_FRAME_BYTES); 1 MiB is its HTTP body limit.
@@ -45,7 +51,12 @@ _MAX_FRAME = 1 << 20
 _HUDDLE_TTL = 3600
 
 
-def _checked(r: httpx.Response) -> httpx.Response:
+def _running_owner() -> tuple[asyncio.AbstractEventLoop, int]:
+    """The event loop and the process an HTTP client built now belongs to."""
+    return asyncio.get_running_loop(), os.getpid()
+
+
+def _checked(r: httpx2.Response) -> httpx2.Response:
     """Raise a readable error carrying the relay's response body on 4xx/5xx.
 
     The bridge explains rejections in the body (e.g. ``{"error": "invalid:
@@ -97,11 +108,30 @@ class BuzzClient:
         self._auth_event_id: str | None = None
         self._subs: dict[str, asyncio.Queue] = {}
         self._pending_ok: dict[str, asyncio.Future] = {}
+        self._http_client: httpx2.AsyncClient | None = None
+        self._http_owner: tuple[asyncio.AbstractEventLoop, int] | None = None
 
     # ------------------------------------------------------------------ HTTP
 
     def _nip98(self, method: str, url: str, body: bytes | None) -> str:
         return _native.sign_nip98(self._secret, method, url, body)
+
+    def _bridge(self) -> httpx2.AsyncClient:
+        """The HTTP client every bridge request goes through: built at the
+        first one, reading the environment's proxies and certificates then,
+        and kept until :meth:`aclose`.
+
+        Its connections belong to the event loop and the process it was
+        built in, so a request from another loop, or from a forked child,
+        builds a new client. The old one is dropped, not closed: closing it
+        needs its own loop, and in a child it would act on connections the
+        parent still uses.
+        """
+        owner = _running_owner()
+        if self._http_client is None or self._http_owner != owner:
+            self._http_client = httpx2.AsyncClient(timeout=_HTTP_TIMEOUT)
+            self._http_owner = owner
+        return self._http_client
 
     async def post_event(self, event_json: str) -> dict:
         """POST a signed event to the HTTP bridge (non-ephemeral kinds only).
@@ -116,8 +146,7 @@ class BuzzClient:
             "Authorization": self._nip98("POST", url, body),
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=20.0) as c:
-            return _checked(await c.post(url, content=body, headers=headers)).json()
+        return _checked(await self._bridge().post(url, content=body, headers=headers)).json()
 
     async def send_message(
         self,
@@ -274,9 +303,8 @@ class BuzzClient:
             "Authorization": self._nip98("POST", url, body),
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=20.0) as c:
-            data = _checked(await c.post(url, content=body, headers=headers)).json()
-            return data if isinstance(data, list) else []
+        data = _checked(await self._bridge().post(url, content=body, headers=headers)).json()
+        return data if isinstance(data, list) else []
 
     async def list_channels(self) -> list[dict]:
         """List channel metadata (kind 39000) as ``{channel_id, name, event}``."""
@@ -377,30 +405,30 @@ class BuzzClient:
         Accepts a full ``.../invite/<code>`` URL or a bare code.
         """
         code = code_or_url.rsplit("/invite/", 1)[-1].strip().strip("/")
-        async with httpx.AsyncClient(timeout=20.0) as c:
-            policy = (await c.get(f"{self._http}/api/join-policy")).json().get("policy")
-            receipt = None
-            if policy:
-                rp = await c.post(
-                    f"{self._http}/api/invites/accept-policy",
-                    json={
-                        "code": code,
-                        "policy_version": policy["version"],
-                        "age_confirmed": True,
-                    },
-                )
-                receipt = _checked(rp).json()["receipt"]
-            payload: dict = {"code": code}
-            if receipt:
-                payload["policy_receipt"] = receipt
-            url = f"{self._http}/api/invites/claim"
-            body = json.dumps(payload).encode("utf-8")
-            headers = {
-                "Authorization": self._nip98("POST", url, body),
-                "Content-Type": "application/json",
-            }
-            rc = await c.post(url, content=body, headers=headers)
-            return _checked(rc).json()
+        c = self._bridge()
+        policy = (await c.get(f"{self._http}/api/join-policy")).json().get("policy")
+        receipt = None
+        if policy:
+            rp = await c.post(
+                f"{self._http}/api/invites/accept-policy",
+                json={
+                    "code": code,
+                    "policy_version": policy["version"],
+                    "age_confirmed": True,
+                },
+            )
+            receipt = _checked(rp).json()["receipt"]
+        payload: dict = {"code": code}
+        if receipt:
+            payload["policy_receipt"] = receipt
+        url = f"{self._http}/api/invites/claim"
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Authorization": self._nip98("POST", url, body),
+            "Content-Type": "application/json",
+        }
+        rc = await c.post(url, content=body, headers=headers)
+        return _checked(rc).json()
 
     # ------------------------------------------------------------- WebSocket
 
@@ -409,7 +437,7 @@ class BuzzClient:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        await self.close()
+        await self.aclose()
 
     async def connect(self) -> None:
         """Open the WebSocket and complete the NIP-42 auth handshake.
@@ -569,7 +597,8 @@ class BuzzClient:
         """Cancel the reader task and close the WebSocket.
 
         The WebSocket is closed even when the reader ended on an error,
-        which is raised once it is.
+        which is raised once it is. The HTTP client stays open for the
+        bridge requests: :meth:`aclose` closes both.
         """
         try:
             if self._reader is not None:
@@ -581,3 +610,16 @@ class BuzzClient:
             if self._ws is not None:
                 await self._ws.close()
                 self._ws = None
+
+    async def aclose(self) -> None:
+        """Close the WebSocket (:meth:`close`) and the HTTP client the bridge
+        requests share. The HTTP client is closed even when :meth:`close`
+        raises; a later bridge request builds a new one. An HTTP client built
+        on another event loop, or in a parent process, is dropped unclosed
+        (see :meth:`_bridge`)."""
+        try:
+            await self.close()
+        finally:
+            http_client, self._http_client = self._http_client, None
+            if http_client is not None and self._http_owner == _running_owner():
+                await http_client.aclose()
